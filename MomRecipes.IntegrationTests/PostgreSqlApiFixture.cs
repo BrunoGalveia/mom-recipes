@@ -1,3 +1,4 @@
+using System.Net.Http.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
@@ -12,7 +13,9 @@ namespace MomRecipes.IntegrationTests;
 public sealed class PostgreSqlApiFixture : IAsyncLifetime
 {
     private const string ConnectionStringVariable = "MOM_RECIPES_TEST_POSTGRES";
+    private const string TestPassword = "integration-only-password";
     private readonly WebApplicationFactory<Program> _factory;
+    public HttpClient AdminClient { get; private set; } = null!;
 
     public PostgreSqlApiFixture()
     {
@@ -33,7 +36,12 @@ public sealed class PostgreSqlApiFixture : IAsyncLifetime
         {
             builder.UseEnvironment("Testing");
             builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
-                new Dictionary<string, string?> { ["ConnectionStrings:MomRecipes"] = testDatabase.ConnectionString }));
+                new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:MomRecipes"] = testDatabase.ConnectionString,
+                    ["Accounts:Admin:Password"] = TestPassword,
+                    ["Accounts:User:Password"] = TestPassword
+                }));
         });
     }
 
@@ -50,6 +58,23 @@ public sealed class PostgreSqlApiFixture : IAsyncLifetime
     {
         await using var scope = _factory.Services.CreateAsyncScope();
         await scope.ServiceProvider.GetRequiredService<MomRecipesDbContext>().Database.MigrateAsync();
+        AdminClient = CreateClient();
+        await SignInAsync(AdminClient, "admin");
+    }
+
+    public static async Task SignInAsync(HttpClient client, string username)
+    {
+        await SetSessionTokenAsync(client);
+        using var response = await client.PostAsJsonAsync("/api/auth/login", new { username, password = TestPassword });
+        response.EnsureSuccessStatusCode();
+        await SetSessionTokenAsync(client);
+    }
+
+    private static async Task SetSessionTokenAsync(HttpClient client)
+    {
+        var session = await client.GetFromJsonAsync<SessionToken>("/api/auth/session");
+        client.DefaultRequestHeaders.Remove("X-CSRF-TOKEN");
+        client.DefaultRequestHeaders.Add("X-CSRF-TOKEN", session!.CsrfToken);
     }
 
     public async Task DisposeAsync()
@@ -61,7 +86,10 @@ public sealed class PostgreSqlApiFixture : IAsyncLifetime
         }
         finally
         {
+            AdminClient?.Dispose();
             await _factory.DisposeAsync();
         }
     }
+
+    private sealed record SessionToken(string CsrfToken);
 }

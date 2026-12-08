@@ -9,10 +9,10 @@ using Xunit;
 namespace MomRecipes.IntegrationTests;
 
 public sealed class RecipeEndpointsTests(PostgreSqlApiFixture fixture)
-    : IClassFixture<PostgreSqlApiFixture>, IDisposable
+    : IClassFixture<PostgreSqlApiFixture>
 {
     private const string RecipesUrl = "/api/recipes";
-    private readonly HttpClient _client = fixture.CreateClient();
+    private readonly HttpClient _client = fixture.AdminClient;
 
     [Fact]
     public async Task PostJson_CreatesRecipeAndReturnsItsLocation()
@@ -301,9 +301,50 @@ public sealed class RecipeEndpointsTests(PostgreSqlApiFixture fixture)
         Assert.Equal(tagId, Assert.Single(remaining.Items[0].Tags).Id);
     }
 
-    public void Dispose()
+    [Fact]
+    public async Task Permissions_AllowReadAndRejectNonAdminWritesAndMissingCsrfToken()
     {
-        _client.Dispose();
+        using var visitor = fixture.CreateClient();
+        using var anonymousWrite = await visitor.PostAsJsonAsync(RecipesUrl, new { title = "Denied" });
+        Assert.Equal(HttpStatusCode.Unauthorized, anonymousWrite.StatusCode);
+
+        using var user = fixture.CreateClient();
+        await PostgreSqlApiFixture.SignInAsync(user, "user");
+        using var read = await user.GetAsync(RecipesUrl + "?name=recipe");
+        using var recipeWrite = await user.PostAsJsonAsync(RecipesUrl, new { title = "Denied" });
+        using var ingredientWrite = await user.PostAsJsonAsync("/api/ingredients", new { name = "Denied" });
+        Assert.Equal(HttpStatusCode.OK, read.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, recipeWrite.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, ingredientWrite.StatusCode);
+
+        using var admin = fixture.CreateClient();
+        await PostgreSqlApiFixture.SignInAsync(admin, "admin");
+        admin.DefaultRequestHeaders.Remove("X-CSRF-TOKEN");
+        using var withoutToken = await admin.PostAsJsonAsync(RecipesUrl, new { title = "Denied" });
+        Assert.Equal(HttpStatusCode.BadRequest, withoutToken.StatusCode);
+    }
+
+    [Fact]
+    public async Task Admin_ManagesIngredientsAndCannotDeleteAnIngredientInUse()
+    {
+        using var create = await _client.PostAsJsonAsync("/api/ingredients", new { name = "Managed carrot" });
+        var ingredient = await ReadAsync<IngredientDto>(create, HttpStatusCode.Created);
+        var url = "/api/ingredients/" + ingredient.Id;
+        using var edit = await _client.PutAsJsonAsync(url, new { name = "Edited carrot" });
+        var updated = await ReadAsync<IngredientDto>(edit, HttpStatusCode.OK);
+        Assert.Equal("Edited carrot", updated.Name);
+
+        var recipe = await CreateAsync(new { title = "Ingredient management fixture",
+            ingredients = new[] { new { ingredientId = ingredient.Id } } });
+        using var blocked = await _client.DeleteAsync(url);
+        Assert.Equal(HttpStatusCode.Conflict, blocked.StatusCode);
+
+        using var recipeDeleted = await _client.DeleteAsync(RecipesUrl + "/" + recipe.Id);
+        using var ingredientDeleted = await _client.DeleteAsync(url);
+        using var missing = await _client.GetAsync(url);
+        Assert.Equal(HttpStatusCode.NoContent, recipeDeleted.StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, ingredientDeleted.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
     }
 
     private async Task<RecipeDto> CreateAsync<T>(T body)
